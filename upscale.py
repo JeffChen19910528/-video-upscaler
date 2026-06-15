@@ -388,9 +388,13 @@ def upscale_ai(input_path, output_path, scale, ffmpeg, ffprobe, model_name):
             print(f"\n[Chunk {chunk_idx + 1}]  {start_t:.1f}s – {start_t + chunk_dur:.1f}s")
 
             # Step 1: extract this chunk's frames
+            # -vsync cfr forces a constant frame rate so every chunk produces
+            # exactly round(fps * chunk_dur) frames regardless of VFR input.
+            # Without this, VFR sources drop duplicate frames, shortening
+            # segments and causing audio to run ahead of video.
             subprocess.run([
                 ffmpeg, "-ss", str(start_t), "-i", input_path,
-                "-t", str(chunk_dur), "-vsync", "0",
+                "-t", str(chunk_dur), "-vsync", "cfr",
                 str(frames_in / "%08d.png"), "-y",
             ], check=True, capture_output=True)
 
@@ -413,6 +417,7 @@ def upscale_ai(input_path, output_path, scale, ffmpeg, ffprobe, model_name):
                 "-framerate", str(fps),
                 "-i", str(frames_out / "%08d.png"),
                 *_encoder_args(use_nvenc),
+                "-r", str(fps),
                 "-y", str(seg_path),
             ], check=True, capture_output=True)
             seg_paths.append(seg_path)
