@@ -1,6 +1,6 @@
 # Video Super-Resolution Upscaler
 
-繁體中文 | [English](README.en.md)
+[繁體中文](README.md) | English
 
 Upscale low-resolution videos (e.g. 640×480) to HD quality (720p / 1080p / 4K) using three interfaces:
 
@@ -292,7 +292,7 @@ Run all unit and integration tests:
 python -m unittest test_upscale -v
 ```
 
-Test coverage (82 test cases — 73 pass + 9 skip requiring `test_clip.mp4`):
+Test coverage (91 test cases — 82 pass + 9 skip requiring `test_clip.mp4`):
 
 | Module | Test class | Description |
 |--------|------------|-------------|
@@ -306,6 +306,8 @@ Test coverage (82 test cases — 73 pass + 9 skip requiring `test_clip.mp4`):
 | `upscale.py` | `TestUpscaleFramesThreaded` | Threaded I/O pipeline (requires opencv) |
 | `upscale.py` | `TestGetVideoInfo` | Video info extraction (requires ffprobe + test_clip.mp4) |
 | `upscale.py` | `TestUpscaleSimple` | Lanczos upscale integration test (requires ffmpeg) |
+| `upscaler_common.py` | `TestBuildUpscaleCmd` | Shared upscale.py invocation command building (GUI + batch) |
+| `upscaler_common.py` | `TestFindVideoFiles` | Video extension filtering and recursive search |
 | `batch_upscale.py` | `TestFmtTime` | Time formatting |
 | `batch_upscale.py` | `TestProcessFile` | Subprocess invocation logic (mocked) |
 | `launcher.py` | `TestFmtEta` | GUI countdown time formatting |
@@ -341,9 +343,10 @@ print('patched:', p)
 video/
 ├── start.bat           # Double-click to open GUI (entry point for general users)
 ├── launcher.py         # GUI main application (live progress, language switcher, GPU status)
-├── upscale.py          # Single-file CLI tool
+├── upscale.py          # Single-file CLI tool (core upscaling logic)
 ├── batch_upscale.py    # Batch processing CLI tool
-├── test_upscale.py     # Unit and integration tests (82 test cases)
+├── upscaler_common.py  # Shared constants and command builder for launcher.py / batch_upscale.py
+├── test_upscale.py     # Unit and integration tests (91 test cases)
 ├── force_delete.bat    # Force-delete launcher (drag-and-drop or double-click)
 ├── force_delete.ps1    # Force-delete logic (retry + reboot scheduling)
 ├── install_ai.bat      # One-click AI package installer (CLI version)

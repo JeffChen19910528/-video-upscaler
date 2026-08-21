@@ -20,6 +20,7 @@ sys.path.insert(0, str(REPO))
 
 import upscale
 import batch_upscale
+import upscaler_common
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -241,17 +242,21 @@ class TestAutoTileSize(unittest.TestCase):
     def test_vram_above_10gb_returns_0(self):
         self.assertEqual(self._patched(11 * 1024 ** 3), 0)
 
-    def test_vram_exactly_10gb_returns_0(self):
-        self.assertEqual(self._patched(10 * 1024 ** 3), 0)
+    def test_vram_8gb_returns_0(self):
+        # "8GB" cards report ~7.8 GiB actual, still above the 7.5 GiB no-tile threshold
+        self.assertEqual(self._patched(8 * 1024 ** 3), 0)
 
-    def test_vram_8gb_returns_768(self):
-        self.assertEqual(self._patched(8 * 1024 ** 3), 768)
+    def test_vram_exactly_7_5gb_returns_0(self):
+        self.assertEqual(self._patched(int(7.5 * 1024 ** 3)), 0)
 
-    def test_vram_6gb_returns_512(self):
-        self.assertEqual(self._patched(6 * 1024 ** 3), 512)
+    def test_vram_6gb_returns_768(self):
+        self.assertEqual(self._patched(6 * 1024 ** 3), 768)
 
-    def test_vram_4gb_returns_256(self):
-        self.assertEqual(self._patched(4 * 1024 ** 3), 256)
+    def test_vram_4gb_returns_512(self):
+        self.assertEqual(self._patched(4 * 1024 ** 3), 512)
+
+    def test_vram_2gb_returns_256(self):
+        self.assertEqual(self._patched(2 * 1024 ** 3), 256)
 
     def test_exception_falls_back_to_512(self):
         mock_torch = MagicMock()
@@ -554,6 +559,70 @@ class TestUpscaleSimple(unittest.TestCase):
             with self.assertRaises(Exception):
                 upscale.upscale_simple("/nonexistent.mp4", out, 1280, 720,
                                        self.ffmpeg, self.ffprobe)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# upscaler_common.build_upscale_cmd / find_video_files  (new — shared module)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestBuildUpscaleCmd(unittest.TestCase):
+
+    def test_simple_mode_no_model_arg(self):
+        cmd = upscaler_common.build_upscale_cmd("in.mp4", "out.mp4", "1080p", "simple", "RealESRGAN_x4plus")
+        self.assertNotIn("--model", cmd)
+
+    def test_ai_mode_includes_model_arg(self):
+        cmd = upscaler_common.build_upscale_cmd("in.mp4", "out.mp4", "1080p", "ai", "RealESRGAN_x2plus")
+        self.assertIn("--model", cmd)
+        self.assertIn("RealESRGAN_x2plus", cmd)
+
+    def test_omits_output_when_dst_falsy(self):
+        cmd = upscaler_common.build_upscale_cmd("in.mp4", None, "1080p", "simple", "RealESRGAN_x4plus")
+        self.assertNotIn(None, cmd)
+        self.assertEqual(cmd.count("in.mp4"), 1)
+
+    def test_includes_input_and_output_paths(self):
+        cmd = upscaler_common.build_upscale_cmd("in.mp4", "out.mp4", "1080p", "simple", "RealESRGAN_x4plus")
+        self.assertIn("in.mp4", cmd)
+        self.assertIn("out.mp4", cmd)
+
+    def test_target_forwarded(self):
+        cmd = upscaler_common.build_upscale_cmd("in.mp4", "out.mp4", "4k", "simple", "RealESRGAN_x4plus")
+        idx = cmd.index("--target")
+        self.assertEqual(cmd[idx + 1], "4k")
+
+
+class TestFindVideoFiles(unittest.TestCase):
+
+    def test_finds_only_video_extensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "a.mp4").touch()
+            (d / "b.txt").touch()
+            (d / "c.mkv").touch()
+            files = upscaler_common.find_video_files(d, recursive=False)
+            names = {f.name for f in files}
+            self.assertEqual(names, {"a.mp4", "c.mkv"})
+
+    def test_non_recursive_ignores_subfolders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub = d / "sub"
+            sub.mkdir()
+            (d / "a.mp4").touch()
+            (sub / "b.mp4").touch()
+            files = upscaler_common.find_video_files(d, recursive=False)
+            self.assertEqual({f.name for f in files}, {"a.mp4"})
+
+    def test_recursive_includes_subfolders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub = d / "sub"
+            sub.mkdir()
+            (d / "a.mp4").touch()
+            (sub / "b.mp4").touch()
+            files = upscaler_common.find_video_files(d, recursive=True)
+            self.assertEqual({f.name for f in files}, {"a.mp4", "b.mp4"})
 
 
 # ─────────────────────────────────────────────────────────────────────────────

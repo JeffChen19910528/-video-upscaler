@@ -12,10 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv",
-              ".webm", ".m4v", ".ts", ".mts", ".mpg", ".mpeg"}
-
-UPSCALE_PY = Path(__file__).parent / "upscale.py"
+from upscaler_common import UPSCALE_PY, build_upscale_cmd, find_video_files
 
 
 def fmt_time(seconds: float) -> str:
@@ -25,11 +22,7 @@ def fmt_time(seconds: float) -> str:
 
 
 def process_file(src: Path, dst: Path, args) -> bool:
-    cmd = [sys.executable, str(UPSCALE_PY), str(src), str(dst),
-           "--target", args.target, "--mode", args.mode]
-    if args.mode == "ai":
-        cmd += ["--model", args.model]
-
+    cmd = build_upscale_cmd(src, dst, args.target, args.mode, args.model)
     result = subprocess.run(cmd)
     return result.returncode == 0
 
@@ -73,8 +66,7 @@ Examples:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Collect files ─────────────────────────────────────────────────────
-    pattern = "**/*" if args.recursive else "*"
-    files = sorted(f for f in input_dir.glob(pattern) if f.suffix.lower() in VIDEO_EXTS)
+    files = find_video_files(input_dir, args.recursive)
 
     if not files:
         print(f"No video files found in: {input_dir}")

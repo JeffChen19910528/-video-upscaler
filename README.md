@@ -292,7 +292,7 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 python -m unittest test_upscale -v
 ```
 
-測試涵蓋範圍（82 個測試案例，73 通過 + 9 跳過需 test_clip.mp4）：
+測試涵蓋範圍（91 個測試案例，82 通過 + 9 跳過需 test_clip.mp4）：
 
 | 模組 | 測試類別 | 說明 |
 |------|----------|------|
@@ -306,6 +306,8 @@ python -m unittest test_upscale -v
 | `upscale.py` | `TestUpscaleFramesThreaded` | 執行緒 I/O 流水線（需 opencv） |
 | `upscale.py` | `TestGetVideoInfo` | 影片資訊讀取（需 ffprobe + test_clip.mp4） |
 | `upscale.py` | `TestUpscaleSimple` | Lanczos 轉檔整合測試（需 ffmpeg） |
+| `upscaler_common.py` | `TestBuildUpscaleCmd` | GUI / 批次共用的 upscale.py 呼叫指令組裝 |
+| `upscaler_common.py` | `TestFindVideoFiles` | 影片副檔名篩選與遞迴搜尋 |
 | `batch_upscale.py` | `TestFmtTime` | 時間格式化 |
 | `batch_upscale.py` | `TestProcessFile` | 子程序呼叫邏輯（mock） |
 | `launcher.py` | `TestFmtEta` | GUI 倒數時間格式化 |
@@ -341,9 +343,10 @@ print('patched:', p)
 video/
 ├── start.bat           # 雙擊開啟 GUI（一般使用者入口）
 ├── launcher.py         # GUI 圖形介面主程式（含即時進度、語系切換、GPU 狀態）
-├── upscale.py          # 單一影片命令列工具
+├── upscale.py          # 單一影片命令列工具（核心轉檔邏輯）
 ├── batch_upscale.py    # 批次轉檔命令列工具
-├── test_upscale.py     # 單元測試與整合測試（82 個測試案例）
+├── upscaler_common.py  # launcher.py / batch_upscale.py 共用常數與指令組裝
+├── test_upscale.py     # 單元測試與整合測試（91 個測試案例）
 ├── force_delete.bat    # 強制刪除啟動器（拖曳或雙擊使用）
 ├── force_delete.ps1    # 強制刪除邏輯（重試 + 重開機排程）
 ├── install_ai.bat      # AI 套件一鍵安裝（命令列版）

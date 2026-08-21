@@ -8,17 +8,13 @@ from tkinter import ttk, filedialog, scrolledtext, messagebox
 import threading
 import subprocess
 import sys
-import os
 import queue
 from pathlib import Path
 
-SCRIPT_DIR  = Path(__file__).parent
-UPSCALE_PY  = SCRIPT_DIR / "upscale.py"
-PYTHON      = sys.executable
-
-VIDEO_EXTS  = {".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".mts", ".mpg", ".mpeg"}
-TARGET_OPTS = ["480p", "720p", "1080p", "1440p", "4k"]
-MODEL_OPTS  = ["RealESRGAN_x4plus", "RealESRGAN_x2plus"]
+from upscaler_common import (
+    UPSCALE_PY, PYTHON, VIDEO_EXTS, TARGET_OPTS, MODEL_OPTS,
+    build_upscale_cmd, find_video_files,
+)
 
 # ── Translations ───────────────────────────────────────────────────────────────
 LANGS: dict[str, dict[str, str]] = {
@@ -540,12 +536,8 @@ class App:
             self.log_q.put(("_done_err", None))
 
     def _run_single(self, src: str, dst: str | None):
-        cmd = [PYTHON, str(UPSCALE_PY), src]
-        if dst:
-            cmd.append(dst)
-        cmd += ["--target", self.target_var.get(), "--mode", self.method_var.get()]
-        if self.method_var.get() == "ai":
-            cmd += ["--model", self.model_var.get()]
+        cmd = build_upscale_cmd(src, dst, self.target_var.get(),
+                                 self.method_var.get(), self.model_var.get())
         self._exec(cmd)
 
     def _run_batch(self):
@@ -553,8 +545,7 @@ class App:
         output_dir = Path(self.output_var.get()) if self.output_var.get() else input_dir / "upscaled"
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        pattern = "**/*" if self.recursive_var.get() else "*"
-        files = sorted(f for f in input_dir.glob(pattern) if f.suffix.lower() in VIDEO_EXTS)
+        files = find_video_files(input_dir, self.recursive_var.get())
 
         if not files:
             self.log_q.put(("warn", self._t("log_no_videos")))
