@@ -5,16 +5,62 @@ One-click interface for single and batch upscaling.
 
 import tkinter as tk
 from tkinter import ttk, filedialog, scrolledtext, messagebox
+import json
+import os
+import signal
 import threading
 import subprocess
 import sys
 import queue
+from collections import deque
 from pathlib import Path
 
+from ffmpeg_utils import NO_WINDOW, remove_partials
 from upscaler_common import (
-    UPSCALE_PY, PYTHON, VIDEO_EXTS, TARGET_OPTS, MODEL_OPTS,
-    build_upscale_cmd, find_video_files,
+    UPSCALE_PY, PYTHON, TARGET_OPTS, MODEL_OPTS,
+    build_upscale_cmd, default_output_name, has_nvidia_gpu, install_steps, plan_batch,
 )
+
+MAX_LOG_LINES   = 2000   # older lines are dropped so a long batch can't eat memory
+MAX_LINE_CHARS  = 2000
+MAX_QUEUE_BATCH = 5000   # messages handled per UI tick, so a log flood can't freeze the window
+
+# torch is probed in a child process: importing it here would keep its DLLs
+# loaded and make "Install AI Packages" fail to replace them.
+_GPU_PROBE = """
+import json
+r = {"installed": False, "ver": "", "cuda": False, "gpu": ""}
+try:
+    import torch
+    r.update(installed=True, ver=torch.__version__, cuda=torch.cuda.is_available())
+    if r["cuda"]:
+        r["gpu"] = torch.cuda.get_device_name(0)
+except Exception:
+    pass
+print(json.dumps(r))
+"""
+
+
+def kill_process_tree(proc: subprocess.Popen):
+    """Kill upscale.py together with its ffmpeg children (no extra packages needed)."""
+    if proc.poll() is not None:
+        return
+    try:
+        if sys.platform == "win32":
+            taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                                    "System32", "taskkill.exe")
+            subprocess.run([taskkill, "/T", "/F", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15, creationflags=NO_WINDOW)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        proc.kill()
+
+
+class Cancelled(Exception):
+    pass
 
 # ── Translations ───────────────────────────────────────────────────────────────
 LANGS: dict[str, dict[str, str]] = {
@@ -72,8 +118,8 @@ LANGS: dict[str, dict[str, str]] = {
         "dlg_install_title":    "安裝 AI 套件",
         "dlg_install_body":     (
             "將安裝以下套件（約需 3–10 分鐘）：\n\n"
-            "  • torch + torchvision（自動偵測 GPU，有 NVIDIA 裝 CUDA 版）\n"
-            "  • realesrgan\n  • basicsr\n  • opencv-python\n\n"
+            "  • torch（自動偵測 GPU，有 NVIDIA 裝 CUDA 版）\n"
+            "  • numpy\n\n"
             "是否繼續？"
         ),
         "dlg_need_folder":      "請先選擇資料夾",
@@ -96,7 +142,7 @@ LANGS: dict[str, dict[str, str]] = {
         "log_batch_done":       "\n批次完成 — 成功 {ok} 個，失敗 {fail} 個",
         "log_proc_error":       "程式錯誤（returncode={rc}）",
         "log_unexpected":       "未預期錯誤：{err}",
-        "log_installing_cuda":  "偵測到 NVIDIA GPU，安裝 CUDA 12.8 版 PyTorch（支援 RTX 5000/4000 系列）...",
+        "log_installing_cuda":  "偵測到 NVIDIA GPU，安裝 CUDA 13.0 版 PyTorch（支援 RTX 5000/4000 系列）...",
         "log_installing_cpu":   "未偵測到 NVIDIA GPU，安裝 CPU 版 PyTorch（速度較慢）",
         "log_install_done":     "\nAI 套件安裝完成！",
         "log_install_fail":     "安裝失敗：{err}",
@@ -161,8 +207,8 @@ LANGS: dict[str, dict[str, str]] = {
         "dlg_install_title":    "Install AI Packages",
         "dlg_install_body":     (
             "The following packages will be installed (3–10 min):\n\n"
-            "  • torch + torchvision (auto-detects GPU, installs CUDA build for NVIDIA)\n"
-            "  • realesrgan\n  • basicsr\n  • opencv-python\n\n"
+            "  • torch (auto-detects GPU, installs CUDA build for NVIDIA)\n"
+            "  • numpy\n\n"
             "Continue?"
         ),
         "dlg_need_folder":      "Please select a folder first",
@@ -185,7 +231,7 @@ LANGS: dict[str, dict[str, str]] = {
         "log_batch_done":       "\nBatch complete — {ok} succeeded, {fail} failed",
         "log_proc_error":       "Process error (returncode={rc})",
         "log_unexpected":       "Unexpected error: {err}",
-        "log_installing_cuda":  "NVIDIA GPU detected. Installing CUDA 12.8 PyTorch (supports RTX 5000/4000)...",
+        "log_installing_cuda":  "NVIDIA GPU detected. Installing CUDA 13.0 PyTorch (supports RTX 5000/4000)...",
         "log_installing_cpu":   "No NVIDIA GPU detected. Installing CPU PyTorch (slower)",
         "log_install_done":     "\nAI packages installed!",
         "log_install_fail":     "Installation failed: {err}",
@@ -219,7 +265,8 @@ class App:
         self.process: subprocess.Popen | None = None
         self.log_q: queue.Queue = queue.Queue()
         self.running    = False
-        self.batch_total = 0
+        self.cancel     = threading.Event()
+        self._proc_lock = threading.Lock()
 
         # ── GPU status cache (set by _check_gpu_status) ────────────────────
         self._gpu_status_args: tuple | None = None
@@ -517,58 +564,81 @@ class App:
             messagebox.showerror(self._t("dlg_error"), self._t("dlg_script_missing"))
             return
 
-        self._set_busy(self._t("state_processing"))
-        threading.Thread(target=self._worker, daemon=True).start()
+        # Tk variables are read here, on the UI thread; the worker gets a snapshot.
+        job = {
+            "batch":     self.mode_var.get() == "batch",
+            "src":       src,
+            "dst":       self.output_var.get().strip(),
+            "target":    self.target_var.get(),
+            "method":    self.method_var.get(),
+            "model":     self.model_var.get(),
+            "recursive": self.recursive_var.get(),
+        }
+        self._launch(self._t("state_processing"), lambda: self._run_job(job))
 
-    def _worker(self):
+    def _launch(self, state_msg: str, work):
+        self.cancel = threading.Event()
+        self._set_busy(state_msg)
+        threading.Thread(target=self._worker, args=(work, self.cancel), daemon=True).start()
+
+    def _worker(self, work, cancel: threading.Event):
+        """Run one job. Exactly one _done_* message is posted, when it has really ended."""
+        ok = False
         try:
-            if self.mode_var.get() == "batch":
-                self._run_batch()
-            else:
-                self.log_q.put(("_file_start", Path(self.input_var.get()).name))
-                self._run_single(self.input_var.get(), self.output_var.get() or None)
-            self.log_q.put(("_done_ok", None))
+            work()
+            ok = not cancel.is_set()
+        except Cancelled:
+            pass
         except subprocess.CalledProcessError as e:
             self.log_q.put(("error", self._t("log_proc_error", rc=e.returncode)))
-            self.log_q.put(("_done_err", None))
         except Exception as e:
             self.log_q.put(("error", self._t("log_unexpected", err=e)))
-            self.log_q.put(("_done_err", None))
+        if cancel.is_set():
+            self.log_q.put(("warn", self._t("log_stopped")))
+        self.log_q.put(("_done_ok" if ok else "_done_err", None))
 
-    def _run_single(self, src: str, dst: str | None):
-        cmd = build_upscale_cmd(src, dst, self.target_var.get(),
-                                 self.method_var.get(), self.model_var.get())
-        self._exec(cmd)
+    def _run_job(self, job: dict):
+        if job["batch"]:
+            self._run_batch(job)
+        else:
+            src = Path(job["src"]).resolve()
+            dst = Path(job["dst"]).resolve() if job["dst"] else src.with_name(default_output_name(src))
+            self.log_q.put(("_file_start", src.name))
+            self._run_single(job, src, dst)
 
-    def _run_batch(self):
-        input_dir  = Path(self.input_var.get())
-        output_dir = Path(self.output_var.get()) if self.output_var.get() else input_dir / "upscaled"
+    def _run_single(self, job: dict, src: Path, dst: Path):
+        cmd = build_upscale_cmd(src, dst, job["target"], job["method"], job["model"])
+        try:
+            self._exec(cmd)
+        except (Cancelled, subprocess.CalledProcessError):
+            remove_partials(str(dst))   # a killed child can't clean up after itself
+            raise
+
+    def _run_batch(self, job: dict):
+        input_dir  = Path(job["src"]).resolve()
+        output_dir = Path(job["dst"]).resolve() if job["dst"] else input_dir / "upscaled"
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        files = find_video_files(input_dir, self.recursive_var.get())
-
-        if not files:
+        jobs = plan_batch(input_dir, output_dir, job["recursive"])
+        if not jobs:
             self.log_q.put(("warn", self._t("log_no_videos")))
             return
 
-        total = len(files)
-        self.batch_total = total
+        total = len(jobs)
         self.log_q.put(("info", self._t("log_found", n=total, path=output_dir)))
-        self.log_q.put(("_overall", (0, total)))
 
         ok = fail = 0
-        for i, f in enumerate(files, 1):
-            if not self.running:
-                break
-            out = output_dir / (f.stem + "_upscaled" + f.suffix)
-            self.log_q.put(("info", f"\n[{i}/{total}]  {f.name}"))
+        for i, (src, out) in enumerate(jobs, 1):
+            if self.cancel.is_set():
+                raise Cancelled
+            self.log_q.put(("info", f"\n[{i}/{total}]  {src.name}"))
             self.log_q.put(("_overall", (i - 1, total)))
-            self.log_q.put(("_file_start", f.name))
+            self.log_q.put(("_file_start", src.name))
             try:
-                self._run_single(str(f), str(out))
+                self._run_single(job, src, out)
                 ok += 1
                 self.log_q.put(("ok", self._t("log_done", name=out.name)))
-            except Exception as e:
+            except (subprocess.CalledProcessError, OSError) as e:
                 fail += 1
                 self.log_q.put(("error", self._t("log_failed", err=e)))
 
@@ -576,110 +646,93 @@ class App:
         self.log_q.put(("ok", self._t("log_batch_done", ok=ok, fail=fail)))
 
     def _exec(self, cmd: list):
-        self.log_q.put(("info", "$ " + " ".join(str(c) for c in cmd)))
-        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        self.process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            creationflags=flags,
-        )
-        for raw in self.process.stdout:
-            line = raw.rstrip("\r\n")
-            if not line:
-                continue
-            if line.startswith("PROGRESS:"):
-                parts = line.split(":")
-                if len(parts) == 5:
-                    try:
-                        pct   = float(parts[1])
-                        fps   = parts[2]
-                        speed = parts[3]
-                        eta   = float(parts[4])
-                        self.log_q.put(("_progress", (pct, fps, speed, eta)))
-                    except ValueError:
-                        pass
-                continue
-            lo = line.lower()
-            if any(k in lo for k in ("error", "錯誤", "failed")):
-                tag = "error"
-            elif any(k in lo for k in ("warn", "警告")):
-                tag = "warn"
-            elif any(k in lo for k in ("done", "完成", "✓")):
-                tag = "ok"
-            else:
-                tag = "plain"
-            self.log_q.put((tag, line))
+        self.log_q.put(("info", "$ " + subprocess.list2cmdline([str(c) for c in cmd])))
+        with self._proc_lock:
+            if self.cancel.is_set():
+                raise Cancelled
+            proc = self.process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=NO_WINDOW,
+                start_new_session=sys.platform != "win32",
+            )
+        try:
+            for raw in proc.stdout:
+                self._handle_line(raw.rstrip("\r\n"))
+            proc.wait()
+        finally:
+            kill_process_tree(proc)
+        if self.cancel.is_set():
+            raise Cancelled
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd)
 
-        self.process.wait()
-        rc = self.process.returncode
-        if rc not in (0, None) and self.running:
-            raise subprocess.CalledProcessError(rc, cmd)
+    def _handle_line(self, line: str):
+        if not line:
+            return
+        if line.startswith("PROGRESS:"):
+            parts = line.split(":")
+            if len(parts) == 5:
+                try:
+                    self.log_q.put(("_progress",
+                                    (float(parts[1]), parts[2], parts[3], float(parts[4]))))
+                except ValueError:
+                    pass
+            return
+        lo = line.lower()
+        if any(k in lo for k in ("error", "錯誤", "failed")):
+            tag = "error"
+        elif any(k in lo for k in ("warn", "警告")):
+            tag = "warn"
+        elif any(k in lo for k in ("done", "完成", "✓")):
+            tag = "ok"
+        else:
+            tag = "plain"
+        self.log_q.put((tag, line))
 
     def _stop(self):
-        self.running = False
-        self._kill_children()
-        self.log_q.put(("warn", self._t("log_stopped")))
-        self.log_q.put(("_done_err", None))
+        self.stop_btn.config(state="disabled")
+        self._cancel_running()
 
-    def _kill_children(self):
-        if self.process is None:
-            return
-        try:
-            import psutil
-            parent = psutil.Process(self.process.pid)
-            for child in parent.children(recursive=True):
-                child.kill()
-            parent.kill()
-        except ImportError:
-            self.process.terminate()
-        except Exception:
-            try:
-                self.process.terminate()
-            except Exception:
-                pass
-        self.process = None
+    def _cancel_running(self):
+        with self._proc_lock:
+            self.cancel.set()
+            proc = self.process
+        if proc is not None:
+            kill_process_tree(proc)
 
     def _on_close(self):
-        self.running = False
-        self._kill_children()
+        self._cancel_running()
+        job_dst = self.output_var.get().strip()
+        if job_dst and self.mode_var.get() == "single":
+            remove_partials(job_dst)
         self.root.destroy()
 
     # ── GPU detection ──────────────────────────────────────────────────────
 
     def _check_gpu_status(self):
-        from pathlib import Path as _P
-        import shutil as _sh
-
-        nvsmi_paths = [
-            _sh.which("nvidia-smi"),
-            r"C:\Windows\System32\nvidia-smi.exe",
-            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
-        ]
-        has_nvidia = any(p and _P(p).exists() for p in nvsmi_paths)
-
-        cuda_ok      = False
-        gpu_name     = ""
-        py_ver       = ""
-        is_cpu_build = False
+        info = {"installed": False, "ver": "", "cuda": False, "gpu": ""}
         try:
-            import torch
-            py_ver       = torch.__version__
-            is_cpu_build = "+cpu" in py_ver
-            cuda_ok      = torch.cuda.is_available()
-            if cuda_ok:
-                gpu_name = torch.cuda.get_device_name(0)
-        except ImportError:
-            py_ver = self._t("gpu_not_installed")
-
+            r = subprocess.run([PYTHON, "-c", _GPU_PROBE], capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=120,
+                               creationflags=NO_WINDOW)
+            info.update(json.loads(r.stdout.strip().splitlines()[-1]))
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            pass
+        py_ver = info["ver"] if info["installed"] else self._t("gpu_not_installed")
         # Cache the raw args so _apply_lang can re-render with new language
-        self._gpu_status_args = (cuda_ok, has_nvidia, is_cpu_build, gpu_name, py_ver)
-        self.root.after(0, lambda: self._render_gpu_status(
-            cuda_ok, has_nvidia, is_cpu_build, gpu_name, py_ver))
+        args = (info["cuda"], has_nvidia_gpu(), "+cpu" in info["ver"], info["gpu"], py_ver)
+        self._gpu_status_args = args
+        try:
+            self.root.after(0, lambda: self._render_gpu_status(*args))
+        except (RuntimeError, tk.TclError):
+            pass   # window closed while the probe was still running
 
     def _render_gpu_status(self, cuda_ok, has_nvidia, is_cpu_build, gpu_name, py_ver):
         if cuda_ok:
@@ -713,49 +766,24 @@ class App:
 
     def _install_ai(self):
         if self.running:
-            messagebox.showwarning(self._t("dlg_warn"), self._t("dlg_need_video"))
             return
         if not messagebox.askyesno(self._t("dlg_install_title"),
                                    self._t("dlg_install_body")):
             return
+        self._launch(self._t("state_installing"), self._run_install)
 
-        self._set_busy(self._t("state_installing"))
-
-        def _do():
-            import shutil
-            from pathlib import Path as _P
-            _nvsmi = [
-                shutil.which("nvidia-smi"),
-                r"C:\Windows\System32\nvidia-smi.exe",
-                r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe",
-            ]
-            has_nvidia = any(p and _P(p).exists() for p in _nvsmi)
-
-            if has_nvidia:
-                torch_cmd = [PYTHON, "-m", "pip", "install", "torch", "torchvision",
-                             "--index-url", "https://download.pytorch.org/whl/cu128"]
-                self.log_q.put(("ok", self._t("log_installing_cuda")))
-            else:
-                torch_cmd = [PYTHON, "-m", "pip", "install", "torch", "torchvision",
-                             "--index-url", "https://download.pytorch.org/whl/cpu"]
-                self.log_q.put(("warn", self._t("log_installing_cpu")))
-
-            steps = [
-                torch_cmd,
-                [PYTHON, "-m", "pip", "install", "realesrgan", "basicsr"],
-                [PYTHON, "-m", "pip", "install", "opencv-python"],
-            ]
-            try:
-                for cmd in steps:
-                    self._exec(cmd)
-                self.log_q.put(("ok", self._t("log_install_done")))
-                self.log_q.put(("_done_ok", None))
-                threading.Thread(target=self._check_gpu_status, daemon=True).start()
-            except Exception as e:
-                self.log_q.put(("error", self._t("log_install_fail", err=e)))
-                self.log_q.put(("_done_err", None))
-
-        threading.Thread(target=_do, daemon=True).start()
+    def _run_install(self):
+        nvidia = has_nvidia_gpu()
+        self.log_q.put(("ok", self._t("log_installing_cuda")) if nvidia
+                       else ("warn", self._t("log_installing_cpu")))
+        try:
+            for cmd in install_steps(nvidia):
+                self._exec(cmd)
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.log_q.put(("error", self._t("log_install_fail", err=e)))
+            raise
+        self.log_q.put(("ok", self._t("log_install_done")))
+        threading.Thread(target=self._check_gpu_status, daemon=True).start()
 
     def _clear_log(self):
         self.log.config(state="normal")
@@ -768,6 +796,8 @@ class App:
         self.running = True
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
+        self._install_btn.config(state="disabled")
+        self.gpu_fix_btn.config(state="disabled")
         self.overall_pbar["value"] = 0
         self.file_pbar["value"] = 0
         self.overall_pct_lbl.config(text="")
@@ -781,6 +811,8 @@ class App:
         self.process = None
         self.start_btn.config(state="normal")
         self.stop_btn.config(state="disabled")
+        self._install_btn.config(state="normal")
+        self.gpu_fix_btn.config(state="normal")
         if ok:
             self.overall_pbar["value"] = 100
             self.file_pbar["value"] = 100
@@ -793,17 +825,30 @@ class App:
                                          foreground="#c42b1c")
         self.stats_lbl.config(text="")
 
-    def _append(self, text: str, tag: str = "plain"):
+    def _append_many(self, entries):
+        """
+        Append (text, tag) pairs with one insert, one trim and one scroll. Doing
+        this per line makes the widget cost grow with every message in a flood.
+        """
+        if not entries:
+            return
+        chunks = []
+        for text, tag in entries:          # deque: already capped at MAX_LOG_LINES
+            chunks += [text[:MAX_LINE_CHARS] + "\n", tag]
         self.log.config(state="normal")
-        self.log.insert("end", text + "\n", tag)
+        self.log.insert("end", *chunks)
+        excess = int(self.log.index("end-1c").split(".")[0]) - 1 - MAX_LOG_LINES
+        if excess > 0:
+            self.log.delete("1.0", f"{excess + 1}.0")
         self.log.see("end")
         self.log.config(state="disabled")
 
     # ── Queue polling ──────────────────────────────────────────────────────
 
     def _poll(self):
+        lines: deque = deque(maxlen=MAX_LOG_LINES)
         try:
-            while True:
+            for _ in range(MAX_QUEUE_BATCH):
                 tag, payload = self.log_q.get_nowait()
 
                 if tag == "_done_ok":
@@ -842,11 +887,12 @@ class App:
                     self.stats_lbl.config(text=stats)
 
                 else:
-                    self._append(payload, tag)
+                    lines.append((str(payload), tag))
 
         except queue.Empty:
             pass
-        self.root.after(80, self._poll)
+        self._append_many(lines)
+        self.root.after(10 if not self.log_q.empty() else 80, self._poll)
 
 
 # ── Entry point ────────────────────────────────────────────────────────────

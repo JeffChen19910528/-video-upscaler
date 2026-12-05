@@ -1,0 +1,4 @@
+# torch is installed separately from the matching PyTorch index
+# (see upscaler_common.install_steps / install_ai.bat).
+torch>=2.13
+numpy>=1.26

@@ -4,8 +4,10 @@ Run: python -m pytest test_upscale.py -v
      python -m unittest test_upscale.py -v
 """
 
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -267,102 +269,114 @@ class TestAutoTileSize(unittest.TestCase):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# upscale._upscale_frames_threaded  (new — skip without opencv)
+# ai_engine — streaming pipeline and tiling  (skip without torch)
 # ─────────────────────────────────────────────────────────────────────────────
 
-_HAS_CV2 = True
 try:
-    import cv2 as _cv2
     import numpy as _np
+    import torch as _torch
+    import ai_engine
+    _HAS_TORCH = True
 except ImportError:
-    _HAS_CV2 = False
+    _HAS_TORCH = False
 
 
-@unittest.skipUnless(_HAS_CV2, "opencv-python not installed — skipping threaded tests")
-class TestUpscaleFramesThreaded(unittest.TestCase):
+class _FailingSink(io.RawIOBase):
+    def writable(self):
+        return True
 
-    def _write_dummy_frames(self, dir_path: Path, count: int = 4):
-        """Write tiny 8×8 black PNG files; returns sorted list of Paths."""
-        frames = []
-        for i in range(count):
-            p = dir_path / f"{i + 1:08d}.png"
-            _cv2.imwrite(str(p), _np.zeros((8, 8, 3), dtype=_np.uint8))
-            frames.append(p)
-        return frames
+    def write(self, data):
+        raise BrokenPipeError("encoder died")
 
-    def _passthrough_upsampler(self):
-        m = MagicMock()
-        m.enhance.side_effect = lambda img, outscale: (img, None)
-        return m
 
-    def test_returns_correct_processed_count(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            in_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
-            in_dir.mkdir(); out_dir.mkdir()
-            frames = self._write_dummy_frames(in_dir, 4)
-            result = upscale._upscale_frames_threaded(
-                self._passthrough_upsampler(), frames, out_dir,
-                scale=1, total_frames=10, processed_offset=0, t0_ai=time.time(),
-            )
-            self.assertEqual(result, 4)
+@unittest.skipUnless(_HAS_TORCH, "torch not installed — skipping AI engine tests")
+class TestProcessStream(unittest.TestCase):
+    W, H = 8, 6
 
-    def test_offset_is_added_to_count(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            in_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
-            in_dir.mkdir(); out_dir.mkdir()
-            frames = self._write_dummy_frames(in_dir, 3)
-            result = upscale._upscale_frames_threaded(
-                self._passthrough_upsampler(), frames, out_dir,
-                scale=1, total_frames=10, processed_offset=5, t0_ai=time.time(),
-            )
-            self.assertEqual(result, 8)  # 5 offset + 3 frames
+    def _source(self, values):
+        return io.BytesIO(b"".join(bytes([v]) * (self.W * self.H * 3) for v in values))
 
-    def test_output_files_created_for_every_frame(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            in_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
-            in_dir.mkdir(); out_dir.mkdir()
-            frames = self._write_dummy_frames(in_dir, 5)
-            upscale._upscale_frames_threaded(
-                self._passthrough_upsampler(), frames, out_dir,
-                scale=1, total_frames=5, processed_offset=0, t0_ai=time.time(),
-            )
-            out_files = sorted(out_dir.glob("*.png"))
-            self.assertEqual(len(out_files), 5)
+    def _run(self, values, upsampler=None, sink=None):
+        upsampler = upsampler or MagicMock(side_effect=lambda f: 255 - f)
+        sink = sink or io.BytesIO()
+        n = ai_engine.process_stream(upsampler, self._source(values), sink,
+                                     self.W, self.H, len(values))
+        return n, upsampler, sink
 
-    def test_output_filenames_match_input(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            in_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
-            in_dir.mkdir(); out_dir.mkdir()
-            frames = self._write_dummy_frames(in_dir, 3)
-            upscale._upscale_frames_threaded(
-                self._passthrough_upsampler(), frames, out_dir,
-                scale=1, total_frames=3, processed_offset=0, t0_ai=time.time(),
-            )
-            in_names  = {f.name for f in frames}
-            out_names = {f.name for f in out_dir.glob("*.png")}
-            self.assertEqual(in_names, out_names)
+    def test_every_frame_written_in_order(self):
+        values = list(range(50))
+        n, _, sink = self._run(values)
+        self.assertEqual(n, 50)
+        size = self.W * self.H * 3
+        self.assertEqual([sink.getvalue()[i * size] for i in range(50)], [255 - v for v in values])
 
-    def test_empty_frame_list_returns_offset_unchanged(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out_dir = Path(tmp) / "out"
-            out_dir.mkdir()
-            result = upscale._upscale_frames_threaded(
-                self._passthrough_upsampler(), [], out_dir,
-                scale=1, total_frames=0, processed_offset=7, t0_ai=time.time(),
-            )
-            self.assertEqual(result, 7)
+    def test_identical_frames_inferred_once(self):
+        n, upsampler, sink = self._run([1, 1, 1, 2, 2, 1])
+        self.assertEqual(n, 6)
+        self.assertEqual(upsampler.call_count, 3)
+        self.assertEqual(len(sink.getvalue()), 6 * self.W * self.H * 3)
 
-    def test_enhance_called_once_per_frame(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            in_dir, out_dir = Path(tmp) / "in", Path(tmp) / "out"
-            in_dir.mkdir(); out_dir.mkdir()
-            frames = self._write_dummy_frames(in_dir, 4)
-            upsampler = self._passthrough_upsampler()
-            upscale._upscale_frames_threaded(
-                upsampler, frames, out_dir,
-                scale=1, total_frames=4, processed_offset=0, t0_ai=time.time(),
-            )
-            self.assertEqual(upsampler.enhance.call_count, 4)
+    def test_empty_stream(self):
+        self.assertEqual(self._run([])[0], 0)
+
+    def test_truncated_trailing_frame_ignored(self):
+        src = io.BytesIO(bytes(self.W * self.H * 3 + 5))
+        n = ai_engine.process_stream(lambda f: f, src, io.BytesIO(), self.W, self.H, 1)
+        self.assertEqual(n, 1)
+
+    def test_inference_error_propagates_without_hanging(self):
+        with self.assertRaises(ValueError):
+            self._run(list(range(100)), upsampler=MagicMock(side_effect=ValueError("boom")))
+
+    def test_writer_error_propagates_without_hanging(self):
+        with self.assertRaises(BrokenPipeError):
+            self._run(list(range(100)), sink=_FailingSink())
+
+
+@unittest.skipUnless(_HAS_TORCH, "torch not installed — skipping AI engine tests")
+class TestTiling(unittest.TestCase):
+
+    def test_cores_cover_frame_exactly_once(self):
+        for w, h, tile in [(640, 360, 128), (1281, 721, 512), (100, 80, 128), (257, 257, 128)]:
+            (ww, wh), boxes = ai_engine.tile_boxes(w, h, tile, 10)
+            hits = _np.zeros((h, w), dtype=int)
+            for wx, wy, x0, y0, x1, y1 in boxes:
+                hits[y0:y1, x0:x1] += 1
+                self.assertTrue(0 <= wx <= x0 and x1 <= wx + ww <= w)
+                self.assertTrue(0 <= wy <= y0 and y1 <= wy + wh <= h)
+            self.assertTrue((hits == 1).all())
+
+    def test_windows_respect_limit_with_little_overlap(self):
+        for w, h, tile in [(1280, 720, 512), (1920, 1080, 512), (720, 1280, 256)]:
+            (ww, wh), boxes = ai_engine.tile_boxes(w, h, tile, 10)
+            self.assertLessEqual(ww * wh, (tile + 20) ** 2)
+            self.assertLess(len(boxes) * ww * wh, 1.25 * w * h)
+
+    def _upscaler(self, scale, out, tile):
+        class Nearest(_torch.nn.Module):
+            def forward(self, x):
+                return _torch.nn.functional.interpolate(x, scale_factor=scale, mode="nearest")
+        return ai_engine.Upscaler(Nearest(), scale, _torch.device("cpu"), out, tile=tile)
+
+    def test_tiled_matches_untiled(self):
+        frame = _np.random.randint(0, 256, (150, 301, 3), dtype=_np.uint8)
+        a = self._upscaler(2, (602, 300), 0)(frame)
+        b = self._upscaler(2, (602, 300), 128)(frame)
+        self.assertTrue((a == b).all())
+
+    def test_output_resized_to_requested_target(self):
+        frame = _np.zeros((48, 64, 3), dtype=_np.uint8)
+        self.assertEqual(self._upscaler(4, (144, 108), 0)(frame).shape, (108, 144, 3))
+
+    def test_tampered_weights_are_not_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ai_engine, "WEIGHTS_DIR", Path(tmp)), \
+                patch.object(ai_engine.urllib.request, "urlopen",
+                             return_value=io.BytesIO(b"malicious")):
+            (Path(tmp) / "RealESRGAN_x2plus.pth").write_bytes(b"tampered")
+            with self.assertRaisesRegex(RuntimeError, "Checksum"):
+                ai_engine.ensure_weights("RealESRGAN_x2plus")
+            self.assertEqual(list(Path(tmp).glob("*.part")), [])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -479,10 +493,16 @@ class TestLangStructure(unittest.TestCase):
 # upscale.get_video_info  (integration — requires ffprobe + test_clip.mp4)
 # ─────────────────────────────────────────────────────────────────────────────
 
-TEST_CLIP = REPO / "test_clip.mp4"
+_CLIP_DIR = tempfile.TemporaryDirectory()
+TEST_CLIP = Path(_CLIP_DIR.name) / "test_clip.mp4"
+if upscale.find_ffmpeg():
+    subprocess.run([upscale.find_ffmpeg(), "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=s=640x360:r=30:d=5",
+                    "-f", "lavfi", "-i", "sine=d=5", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-y", str(TEST_CLIP)], check=True)
 
 
-@unittest.skipUnless(TEST_CLIP.exists(), "test_clip.mp4 not found — skipping integration tests")
+@unittest.skipUnless(TEST_CLIP.exists(), "ffmpeg not available — skipping integration tests")
 class TestGetVideoInfo(unittest.TestCase):
 
     @classmethod
@@ -526,7 +546,7 @@ class TestGetVideoInfo(unittest.TestCase):
 # upscale.upscale_simple  (integration — runs actual FFmpeg)
 # ─────────────────────────────────────────────────────────────────────────────
 
-@unittest.skipUnless(TEST_CLIP.exists(), "test_clip.mp4 not found — skipping integration tests")
+@unittest.skipUnless(TEST_CLIP.exists(), "ffmpeg not available — skipping integration tests")
 @unittest.skipUnless(upscale.find_ffmpeg(), "ffmpeg not available — skipping integration tests")
 class TestUpscaleSimple(unittest.TestCase):
 
@@ -677,6 +697,131 @@ class TestProcessFile(unittest.TestCase):
         cmd = mock_run.call_args[0][0]
         idx = cmd.index("--target")
         self.assertEqual(cmd[idx + 1], "4k")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Security / data-safety regressions
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestArgumentSafety(unittest.TestCase):
+
+    def test_dash_filename_is_not_an_option(self):
+        cmd = upscaler_common.build_upscale_cmd("-h.mp4", "-o.mp4", "1080p", "simple", "x")
+        self.assertEqual(cmd[cmd.index("--"):], ["--", "-h.mp4", "-o.mp4"])
+
+    def test_target_out_of_range_or_malformed_rejected(self):
+        for bad in ("60000x60000", "0x0", "axb", "-2x4", "1921x1081", "1x2x3"):
+            with self.assertRaises(ValueError, msg=bad):
+                upscale.resolve_target(640, 360, bad)
+
+    def test_preset_keeps_aspect_ratio(self):
+        self.assertEqual(upscale.resolve_target(640, 480, "1080p")[:2], (1440, 1080))
+        self.assertEqual(upscale.resolve_target(360, 640, "1080p")[:2], (1080, 1920))
+
+    def test_ffmpeg_in_current_directory_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("ffmpeg.exe", "ffmpeg"):
+                (Path(tmp) / name).write_bytes(b"MZ")
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.dict(os.environ, {"PATH": os.pathsep.join([".", ""])}):
+                    found = upscale.find_ffmpeg()
+            finally:
+                os.chdir(old)
+        if found:
+            self.assertTrue(os.path.isabs(found))
+            self.assertNotIn(Path(tmp).name, found)
+
+
+class TestBatchPlanning(unittest.TestCase):
+
+    def test_outputs_unique_and_output_folder_not_reingested(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "sub").mkdir(); (d / "upscaled").mkdir()
+            for rel in ("a.mp4", "a.mkv", "a.webm", "sub/a.mp4", "upscaled/a_upscaled.mp4"):
+                (d / rel).touch()
+            jobs = upscaler_common.plan_batch(d, d / "upscaled", recursive=True)
+            self.assertEqual(len(jobs), 4)
+            self.assertEqual(len({str(o).lower() for _, o in jobs}), 4)
+            self.assertTrue(all(o.suffix != ".webm" for _, o in jobs))
+
+    def test_output_into_input_folder_skips_previous_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "a.mp4").touch(); (d / "a_upscaled.mp4").touch()
+            (d / "b.upscale-part99.mp4").touch(); (d / "folder.mp4").mkdir()
+            self.assertEqual([s.name for s, _ in upscaler_common.plan_batch(d, d, False)], ["a.mp4"])
+
+
+@unittest.skipUnless(upscale.find_ffmpeg(), "ffmpeg not available — skipping integration tests")
+class TestDataSafety(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.d = Path(self.tmp.name)
+        self.clip = self.d / "v.mp4"
+        shutil.copy(TEST_CLIP, self.clip)
+        self.ffmpeg = upscale.find_ffmpeg()
+        self.ffprobe = upscale.ffprobe_for(self.ffmpeg)
+
+    def _simple(self, src, dst):
+        upscale.upscale_simple(str(src), str(dst), 320, 180, self.ffmpeg, self.ffprobe)
+
+    def test_input_is_never_overwritten(self):
+        before = self.clip.read_bytes()
+        for alias in (self.clip, self.d / "." / "V.MP4" if os.name == "nt" else self.clip):
+            with self.assertRaises(ValueError):
+                self._simple(self.clip, alias)
+        self.assertEqual(self.clip.read_bytes(), before)
+
+    def test_failed_job_keeps_existing_output(self):
+        out = self.d / "keep.mp4"
+        out.write_bytes(b"precious")
+        with patch.object(upscale, "_encoder_args", return_value=["-c:v", "no_such_codec"]):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self._simple(self.clip, out)
+        self.assertEqual(out.read_bytes(), b"precious")
+        self.assertEqual(sorted(p.name for p in self.d.iterdir()), ["keep.mp4", "v.mp4"])
+
+    def test_concat_script_disguised_as_video_rejected(self):
+        evil = self.d / "evil.mp4"
+        evil.write_text("ffconcat version 1.0\nfile v.mp4\n")
+        with self.assertRaises(RuntimeError):
+            self._simple(evil, self.d / "out.mp4")
+
+    def test_audio_only_input_gives_clear_error(self):
+        audio = self.d / "audio.mp4"
+        subprocess.run([self.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=d=1", str(audio)],
+                       check=True)
+        with self.assertRaisesRegex(RuntimeError, "No video stream"):
+            self._simple(audio, self.d / "out.mp4")
+
+
+@unittest.skipUnless(_HAS_TORCH and upscale.find_ffmpeg(), "needs torch and ffmpeg")
+class TestAiPipelineEndToEnd(unittest.TestCase):
+    """Real decode → pipeline → encode, with a trivial network in place of Real-ESRGAN."""
+
+    def test_frames_resolution_audio_and_pixel_format(self):
+        class Nearest(_torch.nn.Module):
+            def forward(self, x):
+                return _torch.nn.functional.interpolate(x, scale_factor=2, mode="nearest")
+        ffmpeg = upscale.find_ffmpeg()
+        ffprobe = upscale.ffprobe_for(ffmpeg)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(ai_engine, "load_model", lambda name, dev: Nearest().to(dev)):
+            out = Path(tmp) / "o.mp4"
+            upscale.upscale_ai(str(TEST_CLIP), str(out), 960, 540, ffmpeg, ffprobe,
+                               "RealESRGAN_x2plus")
+            r = subprocess.run([ffprobe, "-v", "error", "-show_streams", "-of", "json", str(out)],
+                               capture_output=True, text=True, check=True)
+            streams = {x["codec_type"]: x for x in json.loads(r.stdout)["streams"]}
+            v = streams["video"]
+            self.assertEqual((v["width"], v["height"], v["pix_fmt"]), (960, 540, "yuv420p"))
+            self.assertEqual(int(v["nb_frames"]), 150)
+            self.assertIn("audio", streams)
 
 
 if __name__ == "__main__":

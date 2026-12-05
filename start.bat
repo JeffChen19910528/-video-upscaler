@@ -1,4 +1,6 @@
 @echo off
+:: never resolve commands from the current folder
+set NoDefaultCurrentDirectoryInExePath=1
 cd /d "%~dp0"
 
 :: Try py launcher (most reliable on Windows), then python, then python3
@@ -12,7 +14,7 @@ where python3 >nul 2>&1
 if not errorlevel 1 ( set PYTHON=python3 & goto :run )
 
 echo [ERROR] Python not found.
-echo Please install Python 3.8+ from https://www.python.org/downloads/
+echo Please install Python 3.10+ from https://www.python.org/downloads/
 pause
 exit /b 1
 

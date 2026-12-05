@@ -12,7 +12,13 @@ import sys
 import time
 from pathlib import Path
 
-from upscaler_common import UPSCALE_PY, build_upscale_cmd, find_video_files
+from ffmpeg_utils import remove_partials
+from upscaler_common import UPSCALE_PY, build_upscale_cmd, plan_batch
+
+
+# Paths containing characters the console code page lacks must not crash the batch
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 
 def fmt_time(seconds: float) -> str:
@@ -58,17 +64,17 @@ Examples:
     if not UPSCALE_PY.exists():
         sys.exit(f"[ERROR] upscale.py not found at {UPSCALE_PY}")
 
-    input_dir = Path(args.input_dir)
+    input_dir = Path(args.input_dir).resolve()
     if not input_dir.is_dir():
         sys.exit(f"[ERROR] Not a directory: {input_dir}")
 
-    output_dir = Path(args.output_dir) if args.output_dir else input_dir / "upscaled"
+    output_dir = Path(args.output_dir).resolve() if args.output_dir else input_dir / "upscaled"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # ── Collect files ─────────────────────────────────────────────────────
-    files = find_video_files(input_dir, args.recursive)
+    jobs = plan_batch(input_dir, output_dir, args.recursive)
 
-    if not files:
+    if not jobs:
         print(f"No video files found in: {input_dir}")
         return
 
@@ -79,7 +85,7 @@ Examples:
     print(f"  Output    : {output_dir}")
     print(f"  Target    : {args.target}")
     print(f"  Mode      : {args.mode.upper()}")
-    print(f"  Files     : {len(files)}")
+    print(f"  Files     : {len(jobs)}")
     print(f"{'='*60}\n")
 
     # ── Process ───────────────────────────────────────────────────────────
@@ -88,30 +94,34 @@ Examples:
     skip_list = []
     batch_start = time.time()
 
-    for i, src in enumerate(files, 1):
-        out = output_dir / (src.stem + "_upscaled" + src.suffix)
-
-        prefix = f"[{i:>{len(str(len(files)))}} / {len(files)}]"
+    width = len(str(len(jobs)))
+    for i, (src, out) in enumerate(jobs, 1):
+        name = str(src.relative_to(input_dir))
+        prefix = f"[{i:>{width}} / {len(jobs)}]"
 
         if args.skip_existing and out.exists():
-            print(f"{prefix}  SKIP  {src.name}")
-            skip_list.append(src.name)
+            print(f"{prefix}  SKIP  {name}")
+            skip_list.append(name)
             continue
 
-        print(f"{prefix}  ►  {src.name}")
-        print(f"            →  {out.name}")
+        print(f"{prefix}  ►  {name}")
+        print(f"            →  {out.name}", flush=True)
 
         t0 = time.time()
-        success = process_file(src, out, args)
+        try:
+            success = process_file(src, out, args) and out.is_file()
+        except KeyboardInterrupt:
+            remove_partials(str(out))
+            sys.exit("[ERROR] Interrupted")
         elapsed = time.time() - t0
 
         if success:
             size_mb = out.stat().st_size / 1_048_576
             print(f"            ✓  Done  ({fmt_time(elapsed)}, {size_mb:.1f} MB)\n")
-            ok_list.append(src.name)
+            ok_list.append(name)
         else:
             print(f"            ✗  FAILED\n")
-            fail_list.append(src.name)
+            fail_list.append(name)
 
     # ── Summary ───────────────────────────────────────────────────────────
     total_time = time.time() - batch_start

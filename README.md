@@ -17,9 +17,8 @@
 | 項目 | 需求 |
 |------|------|
 | 作業系統 | Windows 10 / 11 |
-| Python | 3.8 以上 |
+| Python | 3.10 以上 |
 | FFmpeg | 見安裝步驟 |
-| psutil | 隨 Python 自動安裝 |
 | GPU | 選用（AI 模式有 GPU 快 10 倍以上） |
 
 ---
@@ -36,17 +35,9 @@ winget install --id Gyan.FFmpeg --accept-package-agreements --accept-source-agre
 
 安裝後**重新開啟**終端機讓 PATH 生效。程式會自動從 Windows Registry 尋找 FFmpeg，即使 PATH 尚未更新也能正常運作。
 
-### Step 2：安裝 psutil（建議）
+### Step 2：安裝 AI 套件（AI 模式才需要）
 
-用於關閉視窗時正確終止所有子程序：
-
-```powershell
-pip install psutil
-```
-
-### Step 3：安裝 AI 套件（AI 模式才需要）
-
-**方式 A（推薦）：** 開啟 GUI 後點選「安裝 AI 套件」按鈕，程式會自動偵測 NVIDIA 顯卡並安裝正確的 CUDA 版本。
+**方式 A（推薦）：** 開啟 GUI 後點選「安裝 AI 套件」按鈕，程式會自動偵測 NVIDIA 顯卡並安裝正確的版本。
 
 **方式 B：** 執行資料夾內的批次檔：
 
@@ -54,9 +45,8 @@ pip install psutil
 install_ai.bat
 ```
 
-安裝項目：`torch`（CUDA 12.8 版，支援 RTX 5000/4000 系列）、`realesrgan`、`basicsr`、`opencv-python`
-
----
+安裝項目：`torch` 2.13 以上（有 NVIDIA 顯卡時為 CUDA 13.0 版，需要較新的 NVIDIA 驅動）與 `numpy`。
+不再需要 `realesrgan`、`basicsr`、`opencv-python`。模型權重第一次使用時下載到 `weights/`，並以 SHA-256 驗證。
 
 ## 使用方式
 
@@ -177,13 +167,13 @@ python batch_upscale.py ./raw_videos --recursive --skip-existing
 
 ### 自動安裝（推薦）
 
-開啟 GUI 後點選「安裝 AI 套件」，程式會自動偵測 NVIDIA 顯卡，安裝支援 RTX 5000/4000 系列的 **CUDA 12.8** 版 PyTorch。
+開啟 GUI 後點選「安裝 AI 套件」，程式會自動偵測 NVIDIA 顯卡，安裝 **CUDA 13.0** 版 PyTorch。
 
 ### 手動安裝
 
 ```powershell
-# CUDA 12.8（支援 RTX 5000 Blackwell、RTX 4000 Ada 系列）
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cu130
+pip install -r requirements.txt
 ```
 
 安裝後執行以下指令驗證：
@@ -198,72 +188,69 @@ GUI 啟動時自動偵測並顯示：
 
 | 顯示 | 說明 |
 |------|------|
-| 🟢 `GPU 就緒：RTX 5060   PyTorch 2.x.x+cu128` | 一切正常，AI 模式使用 GPU |
+| 🟢 `GPU 就緒：RTX 5060   PyTorch 2.x.x+cu130` | 一切正常，AI 模式使用 GPU |
 | 🔴 `警告：偵測到 NVIDIA GPU 但 PyTorch 是 CPU 版...` | 裝了 CPU 版，出現**一鍵修復**按鈕 |
 | ⚫ `未偵測到 NVIDIA GPU` | 無 NVIDIA 顯卡，AI 模式使用 CPU |
 
-### AI 模式 GPU 效能優化
+### AI 模式處理管線
+
+```
+FFmpeg 解碼 ─pipe→ 讀取執行緒 → GPU 推論 → 寫入執行緒 ─pipe→ FFmpeg 編碼
+```
 
 | 優化 | 說明 |
 |------|------|
-| NVENC 硬體編碼 | 自動偵測，有 NVIDIA GPU 時用 GPU 編碼取代 CPU libx264 |
-| 執行緒 I/O 流水線 | 讀幀 / GPU 推論 / 寫幀三個執行緒並行，GPU 使用率大幅提升 |
-| VRAM 自動 Tile | 依顯卡 VRAM 自動選擇分塊大小（≥10 GB 不分塊，最快） |
-| FP16 推論 | GPU 模式自動啟用半精度，速度提升約 2 倍 |
+| 記憶體串流 | 影格不寫入磁碟：暫存空間為 0，記憶體用量與影片長度無關 |
+| 重複影格略過 | 完全相同的連續影格只推論一次 |
+| GPU 端前後處理 | 正規化、縮放到目標尺寸、轉回 8-bit 都在 GPU 完成 |
+| VRAM 自動 Tile | 實測模型的 VRAM 用量後決定分塊大小，避免溢出到共享記憶體 |
+| FP16 + channels_last | GPU 模式自動啟用 |
+| NVENC 硬體編碼 | 先試編碼一幀確認可用，否則改用 libx264 |
 
----
+RTX 5060（8 GB）實測：
+
+| 測試（2～5 秒片段） | 重構前 | 重構後 | 暫存磁碟（前→後） |
+|---|---|---|---|
+| AI x2，360p→720p | 49.1 s | 25.9 s | 96 MB → 0 |
+| AI x4，360p→1440p | 172.1 s | 83.8 s | 344 MB → 0 |
+| AI x2，720p→1440p | 99.3 s | 69.2 s | 217 MB → 0 |
+| AI x4，720p→4K（2 s） | 317 s 後失敗 | 137.4 s | — → 0 |
+
+720p→4K 若指定 `--model RealESRGAN_x2plus`，同一片段只需約 41 s（細節略少於 x4plus）。
 
 ## 輸出規格
 
-- 影片編碼：有 NVIDIA GPU 時使用 h264_nvenc（GPU 硬體），否則 libx264（CRF 18）
-- 編碼速度：nvenc preset p4 / libx264 preset medium
-- MP4 結構：moov atom 置於檔頭（`-movflags +faststart`），確保各播放器相容
-- 音訊：直接複製原始音軌，不重新編碼
-- 容器格式：與輸入相同（.mp4 → .mp4）
-
----
+- 影片編碼：H.264 `yuv420p`。AI 模式有 NVIDIA GPU 時用 h264_nvenc，否則與 Lanczos 模式一樣用 libx264（CRF 18）
+- 解析度：預設值（480p～4k）**維持原始長寬比**，縮放到框內（直式影片自動轉向）；自訂 `WxH` 則照指定值，須為偶數且介於 16～7680
+- MP4/MOV 結構：moov atom 置於檔頭（`-movflags +faststart`）
+- 音訊：容器支援時直接複製，否則轉為 AAC（AVI 為 MP3）
+- 容器格式：與輸入相同；`.webm`、`.wmv`、`.mpg` 無法放 H.264，改輸出 `.mp4`
+- 安全寫入：先寫到暫存檔，成功才改名；失敗不會破壞既有檔案，且拒絕「輸出＝輸入」
+- 批次模式：子資料夾結構會對應到輸出資料夾，同名檔案自動區分
 
 ## 強制刪除被鎖住的檔案
 
-轉檔中途停止時，輸出中的 mp4 可能被 FFmpeg 程序鎖住而無法刪除。
+使用 `force_delete.bat`（實際邏輯由 `force_delete.ps1` 執行）：雙擊後在視窗中選擇檔案（`Ctrl` 多選），也可以把檔案拖曳到 bat 上。
 
-使用 `force_delete.bat` 解除鎖定並刪除（實際邏輯由 `force_delete.ps1` 執行）：
+> ⚠️ Windows 批次檔的限制：檔名含 `&`、`^` 等符號且沒有空格時，**不要用拖曳**（cmd 會把檔名的一部分當指令執行），請改用雙擊選檔。
 
-**方式 A：拖曳刪除**
-將要刪除的 mp4 檔案直接**拖曳到 `force_delete.bat` 上面放開**（支援多選）。
-
-**方式 B：雙擊選檔**
-雙擊 `force_delete.bat`，在彈出的視窗中選擇要刪除的檔案（`Ctrl` 多選）。
-
-程式會依序執行：
-1. 強制終止所有 `ffmpeg.exe`、`ffprobe.exe`
-2. 終止執行 `upscale.py` 的 Python 程序
-3. 等待 3 秒讓 OS 釋放檔案控制代碼
-4. 以 PowerShell 強制刪除，最多**重試 5 次**（每次間隔 1 秒）
-5. 若仍無法刪除 → 自動透過 Windows `MoveFileEx` API **排程下次重開機時刪除**
-
-**執行結果說明：**
-
-| 狀態 | 意義 |
-|------|------|
-| `[OK]` | 已立即刪除 |
-| `[REBOOT]` | 重開機後自動刪除，無需再操作 |
-| `[FAIL]` | 右鍵 `force_delete.bat` → 以系統管理員身分執行後再試 |
-
----
+程式會：
+1. 只找出本工具的 `upscale.py` 程序、其 FFmpeg 子程序，以及正在使用所選檔案的 FFmpeg
+2. 列出將停止的程序與將刪除的檔案，**輸入 `y` 才執行**（不接受資料夾）
+3. 刪除最多重試 5 次；仍失敗時詢問是否排程下次重開機刪除（需系統管理員）
 
 ## 疑難排解
 
 **`ffmpeg not found` 錯誤**
 → 程式會自動從 Windows Registry 搜尋 FFmpeg 路徑，通常不需手動設定 PATH。若仍出現此錯誤，請重新安裝 FFmpeg。
 
-**`ModuleNotFoundError: realesrgan`**
+**`AI dependencies not installed`**
 → 尚未安裝 AI 套件，點選 GUI 內「安裝 AI 套件」或執行 `install_ai.bat`。
 
 **AI 模式 CPU 和 GPU 都吃很兇，但 GPU 只有 5% 以下**
 → PyTorch 裝的是 CPU 版，AI 推論完全跑在 CPU。GUI 啟動時的 GPU 狀態列若顯示紅色警告，點選**一鍵修復**重新安裝 CUDA 版本。或手動執行：
 ```powershell
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128 --force-reinstall
+pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
 ```
 安裝完重啟程式，GPU 使用率應明顯上升。
 
@@ -271,7 +258,7 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 → 沒有 GPU 時每幀約需 5～30 秒，長影片需耐心等候；可先用快速模式測試流程。
 
 **記憶體不足（OOM）**
-→ `upscale.py` 已依 VRAM 自動選擇分塊大小。若仍不足，可在 `upscale_ai()` 中手動將 tile 值改為 `256` 或更小。
+→ 程式會依可用 VRAM 自動分塊，記憶體不足時自動改用更小的分塊重試。請先關閉其他佔用 GPU 的程式。
 
 **GUI 無法開啟**
 → 確認 Python 已安裝並加入 PATH；或在終端機直接執行 `python launcher.py`。
@@ -286,70 +273,28 @@ pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
 
 ## 測試
 
-執行所有單元測試與整合測試：
-
 ```powershell
-python -m unittest test_upscale -v
+python -m pytest test_upscale.py -q
 ```
 
-測試涵蓋範圍（91 個測試案例，82 通過 + 9 跳過需 test_clip.mp4）：
-
-| 模組 | 測試類別 | 說明 |
-|------|----------|------|
-| `upscale.py` | `TestParseTime` | 時間字串解析（時/分/秒/小數） |
-| `upscale.py` | `TestResolveTarget` | 解析度轉換與比例計算 |
-| `upscale.py` | `TestCleanup` | 不完整輸出檔清理 |
-| `upscale.py` | `TestFindFfmpeg` | FFmpeg 路徑偵測 |
-| `upscale.py` | `TestCheckNvenc` | NVENC 編碼器偵測（mock） |
-| `upscale.py` | `TestEncoderArgs` | GPU / CPU 編碼器參數生成 |
-| `upscale.py` | `TestAutoTileSize` | VRAM 自動 Tile 大小選擇 |
-| `upscale.py` | `TestUpscaleFramesThreaded` | 執行緒 I/O 流水線（需 opencv） |
-| `upscale.py` | `TestGetVideoInfo` | 影片資訊讀取（需 ffprobe + test_clip.mp4） |
-| `upscale.py` | `TestUpscaleSimple` | Lanczos 轉檔整合測試（需 ffmpeg） |
-| `upscaler_common.py` | `TestBuildUpscaleCmd` | GUI / 批次共用的 upscale.py 呼叫指令組裝 |
-| `upscaler_common.py` | `TestFindVideoFiles` | 影片副檔名篩選與遞迴搜尋 |
-| `batch_upscale.py` | `TestFmtTime` | 時間格式化 |
-| `batch_upscale.py` | `TestProcessFile` | 子程序呼叫邏輯（mock） |
-| `launcher.py` | `TestFmtEta` | GUI 倒數時間格式化 |
-| `launcher.py` | `TestLangStructure` | 翻譯字典完整性與佔位符一致性 |
-
-整合測試需要 `test_clip.mp4`（5 秒測試短片），可從任意影片擷取。
-
----
-
-## 已知相容性修補
-
-安裝 AI 套件後若遇到以下錯誤，程式已自動修補（首次安裝時需手動執行一次）：
-
-**`ModuleNotFoundError: torchvision.transforms.functional_tensor`**
-
-```powershell
-python -c "
-import site, pathlib
-p = pathlib.Path(site.getsitepackages()[0]) / 'basicsr/data/degradations.py'
-p.write_text(p.read_text().replace(
-    'from torchvision.transforms.functional_tensor import rgb_to_grayscale',
-    'from torchvision.transforms.functional import rgb_to_grayscale'
-))
-print('patched:', p)
-"
-```
-
----
+共 107 個測試。整合測試會自動產生測試短片；沒有 FFmpeg 或 torch 時相關測試會略過。涵蓋解析度計算、FFmpeg 探索、串流管線、分塊、權重驗證、資料安全與參數注入回歸測試、端到端 AI 管線。
 
 ## 檔案結構
 
 ```
-video/
+video-upscaler/
 ├── start.bat           # 雙擊開啟 GUI（一般使用者入口）
-├── launcher.py         # GUI 圖形介面主程式（含即時進度、語系切換、GPU 狀態）
-├── upscale.py          # 單一影片命令列工具（核心轉檔邏輯）
+├── launcher.py         # GUI 圖形介面
+├── upscale.py          # 單一影片命令列工具
 ├── batch_upscale.py    # 批次轉檔命令列工具
-├── upscaler_common.py  # launcher.py / batch_upscale.py 共用常數與指令組裝
-├── test_upscale.py     # 單元測試與整合測試（91 個測試案例）
-├── force_delete.bat    # 強制刪除啟動器（拖曳或雙擊使用）
-├── force_delete.ps1    # 強制刪除邏輯（重試 + 重開機排程）
-├── install_ai.bat      # AI 套件一鍵安裝（命令列版）
-├── README.md           # 本說明文件（繁體中文）
-└── README.en.md        # 本說明文件（English）
+├── ai_engine.py        # Real-ESRGAN 網路、權重驗證、串流管線
+├── ffmpeg_utils.py     # FFmpeg 探索、輸入限制、探測、安全寫入
+├── upscaler_common.py  # 共用常數、批次規劃、套件安裝步驟
+├── requirements.txt    # AI 模式相依套件
+├── test_upscale.py     # 單元與整合測試
+├── force_delete.bat    # 強制刪除啟動器
+├── force_delete.ps1    # 強制刪除邏輯
+├── install_ai.bat      # AI 套件安裝（命令列版）
+├── README.md           # 說明文件（繁體中文）
+└── README.en.md        # 說明文件（English）
 ```

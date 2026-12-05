@@ -17,9 +17,8 @@ Upscale low-resolution videos (e.g. 640×480) to HD quality (720p / 1080p / 4K) 
 | Item | Requirement |
 |------|-------------|
 | OS | Windows 10 / 11 |
-| Python | 3.8 or higher |
+| Python | 3.10 or higher |
 | FFmpeg | See installation steps |
-| psutil | Installed automatically with Python |
 | GPU | Optional (AI mode is ~10× faster with GPU) |
 
 ---
@@ -36,27 +35,18 @@ winget install --id Gyan.FFmpeg --accept-package-agreements --accept-source-agre
 
 **Reopen** the terminal after installation for the PATH to take effect. The tool automatically searches for FFmpeg in the Windows Registry, so it works even if PATH has not been refreshed yet.
 
-### Step 2: Install psutil (recommended)
+### Step 2: Install AI packages (AI mode only)
 
-Used to correctly terminate all child processes when the window is closed:
+**Option A (recommended):** open the GUI and click "Install AI Packages". It detects an NVIDIA GPU and installs the matching build.
 
-```powershell
-pip install psutil
-```
-
-### Step 3: Install AI packages (AI mode only)
-
-**Option A (recommended):** Open the GUI and click the **"Install AI Packages"** button. The installer automatically detects your NVIDIA GPU and installs the correct CUDA build.
-
-**Option B:** Run the batch file in the project folder:
+**Option B:** run the batch file:
 
 ```powershell
 install_ai.bat
 ```
 
-Packages installed: `torch` (CUDA 12.8 build, supports RTX 5000/4000 series), `realesrgan`, `basicsr`, `opencv-python`
-
----
+Installs `torch` 2.13+ (CUDA 13.0 build on NVIDIA GPUs; needs a recent NVIDIA driver) and `numpy`.
+`realesrgan`, `basicsr` and `opencv-python` are no longer needed. Model weights are downloaded to `weights/` on first use and verified by SHA-256.
 
 ## Usage
 
@@ -177,16 +167,16 @@ A `batch_log.txt` is written to the output folder after each run recording succe
 
 ### Automatic install (recommended)
 
-Open the GUI and click **"Install AI Packages"**. The installer detects your NVIDIA GPU and installs **CUDA 12.8** PyTorch, which supports the RTX 5000 (Blackwell) and RTX 4000 (Ada) series.
+Open the GUI and click **"Install AI Packages"**. The installer detects your NVIDIA GPU and installs the **CUDA 13.0** build of PyTorch.
 
 ### Manual install
 
 ```powershell
-# CUDA 12.8 — supports RTX 5000 Blackwell and RTX 4000 Ada series
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cu130
+pip install -r requirements.txt
 ```
 
-Verify the installation:
+Verify:
 
 ```powershell
 python -c "import torch; print('CUDA:', torch.cuda.is_available()); print('GPU:', torch.cuda.get_device_name(0))"
@@ -198,72 +188,69 @@ The GUI automatically detects and displays GPU status at startup:
 
 | Display | Meaning |
 |---------|---------|
-| 🟢 `GPU Ready: RTX 5060   PyTorch 2.x.x+cu128` | All good — AI mode uses GPU |
+| 🟢 `GPU Ready: RTX 5060   PyTorch 2.x.x+cu130` | All good — AI mode uses GPU |
 | 🔴 `Warning: NVIDIA GPU detected but PyTorch is CPU build...` | CPU build installed — a **One-Click Fix** button appears |
 | ⚫ `No NVIDIA GPU detected` | No NVIDIA card — AI mode uses CPU |
 
-### AI mode GPU performance optimizations
+### AI processing pipeline
+
+```
+FFmpeg decode ─pipe→ reader thread → GPU inference → writer thread ─pipe→ FFmpeg encode
+```
 
 | Optimization | Description |
-|---|---|
-| NVENC hardware encoding | Auto-detected; uses GPU encoder instead of CPU libx264 when NVIDIA GPU is available |
-| Threaded I/O pipeline | Frame read / GPU inference / frame write run in parallel threads — GPU stays busy |
-| Auto tile size by VRAM | Tile size selected automatically (≥10 GB VRAM = no tiling, fastest) |
-| FP16 inference | Half-precision enabled automatically in GPU mode — ~2× speed boost |
+|------|------|
+| In-memory streaming | Frames never touch disk: zero temp space, memory independent of video length |
+| Duplicate-frame skip | Identical consecutive frames are inferred once |
+| GPU pre/post-processing | Normalize, resize to target and convert to 8-bit on the GPU |
+| VRAM-aware tiling | Tile size chosen from measured model VRAM use, avoiding spill into shared memory |
+| FP16 + channels_last | Enabled automatically on GPU |
+| NVENC | One-frame trial encode first, falls back to libx264 |
 
----
+Measured on an RTX 5060 (8 GB):
+
+| Test (2–5 s clips) | Before | After | Temp disk (before→after) |
+|---|---|---|---|
+| AI x2, 360p→720p | 49.1 s | 25.9 s | 96 MB → 0 |
+| AI x4, 360p→1440p | 172.1 s | 83.8 s | 344 MB → 0 |
+| AI x2, 720p→1440p | 99.3 s | 69.2 s | 217 MB → 0 |
+| AI x4, 720p→4K (2 s) | failed after 317 s | 137.4 s | — → 0 |
+
+For 720p→4K, `--model RealESRGAN_x2plus` takes about 41 s on the same clip (slightly less detail than x4plus).
 
 ## Output Specs
 
-- Video codec: `h264_nvenc` (GPU hardware, when NVIDIA available) or `libx264` CRF 18 (CPU)
-- Encoding preset: nvenc `p4` / libx264 `medium`
-- MP4 structure: moov atom at front (`-movflags +faststart`) for broad player compatibility
-- Audio: copied from source without re-encoding
-- Container: matches input (.mp4 → .mp4)
-
----
+- Video: H.264 `yuv420p`. AI mode uses h264_nvenc on NVIDIA GPUs; otherwise (and in Lanczos mode) libx264 CRF 18
+- Resolution: presets (480p–4k) **keep the source aspect ratio**, fitting inside the box (rotated for portrait); an explicit `WxH` is used as given and must be even, 16–7680
+- MP4/MOV: `-movflags +faststart`
+- Audio: copied when the container supports it, otherwise AAC (MP3 for AVI)
+- Container: same as input; `.webm`, `.wmv`, `.mpg` cannot hold H.264 and become `.mp4`
+- Safe writes: output goes to a temporary file and is renamed only on success; "output = input" is refused
+- Batch: subfolder layout is mirrored and same-named files are disambiguated
 
 ## Force-Delete Locked Files
 
-If encoding is stopped mid-way, the output `.mp4` may be locked by FFmpeg and cannot be deleted normally.
+Use `force_delete.bat` (logic in `force_delete.ps1`): double-click and pick files (`Ctrl` for multi-select), or drag files onto the bat.
 
-Use `force_delete.bat` to unlock and remove it (logic handled by `force_delete.ps1`):
+> ⚠️ Batch-file limitation: **do not drag** a file whose name contains `&` or `^` and no spaces (cmd would run part of the name as a command). Use the picker instead.
 
-**Option A: Drag and drop**
-Drag the locked `.mp4` file(s) **onto `force_delete.bat`** and release (multi-select supported).
-
-**Option B: Double-click and pick**
-Double-click `force_delete.bat` and select the file(s) in the dialog (`Ctrl` for multi-select).
-
-The script runs in sequence:
-1. Force-terminate all `ffmpeg.exe` and `ffprobe.exe` processes
-2. Terminate any Python process running `upscale.py`
-3. Wait 3 seconds for the OS to release file handles
-4. Force-delete via PowerShell, retrying up to **5 times** (1 second apart)
-5. If still locked → schedule deletion via Windows `MoveFileEx` API **on next reboot**
-
-**Status codes:**
-
-| Status | Meaning |
-|--------|---------|
-| `[OK]` | Deleted immediately |
-| `[REBOOT]` | Will be deleted automatically on next reboot |
-| `[FAIL]` | Right-click `force_delete.bat` → Run as Administrator and retry |
-
----
+The script:
+1. Finds only this tool's `upscale.py` processes, their FFmpeg children, and FFmpeg processes using the selected files
+2. Lists what it will stop and delete, and **proceeds only after you type `y`** (folders are refused)
+3. Retries deletion 5 times; then offers deletion on next reboot (requires Administrator)
 
 ## Troubleshooting
 
 **`ffmpeg not found` error**
 → The tool searches the Windows Registry automatically. If the error persists, reinstall FFmpeg.
 
-**`ModuleNotFoundError: realesrgan`**
-→ AI packages not installed. Click "Install AI Packages" in the GUI or run `install_ai.bat`.
+**`AI dependencies not installed`**
+→ Click "Install AI Packages" in the GUI or run `install_ai.bat`.
 
 **AI mode hammers CPU at 99% but GPU stays at 0–5%**
 → A CPU build of PyTorch is installed — AI inference runs entirely on CPU. If the GPU status bar shows a red warning, click **One-Click Fix** to reinstall the CUDA build. Or run manually:
 ```powershell
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128 --force-reinstall
+pip install "torch>=2.13" --index-url https://download.pytorch.org/whl/cu130 --force-reinstall
 ```
 Restart the app after installation; GPU utilization should rise significantly.
 
@@ -271,7 +258,7 @@ Restart the app after installation; GPU utilization should rise significantly.
 → Without a GPU, each frame takes 5–30 seconds. Long videos require patience; use fast mode first to verify the workflow.
 
 **Out of memory (OOM)**
-→ Tile size is selected automatically based on VRAM. If OOM persists, manually set a smaller tile value (e.g. `256`) in `upscale_ai()`.
+→ Tiling follows free VRAM and retries with smaller tiles on OOM. Close other programs using the GPU.
 
 **GUI won't open**
 → Confirm Python is installed and in PATH; or run `python launcher.py` directly from the terminal.
@@ -286,70 +273,28 @@ Restart the app after installation; GPU utilization should rise significantly.
 
 ## Testing
 
-Run all unit and integration tests:
-
 ```powershell
-python -m unittest test_upscale -v
+python -m pytest test_upscale.py -q
 ```
 
-Test coverage (91 test cases — 82 pass + 9 skip requiring `test_clip.mp4`):
-
-| Module | Test class | Description |
-|--------|------------|-------------|
-| `upscale.py` | `TestParseTime` | Time string parsing (h/m/s/fractions) |
-| `upscale.py` | `TestResolveTarget` | Resolution conversion and scale factor |
-| `upscale.py` | `TestCleanup` | Incomplete output file removal |
-| `upscale.py` | `TestFindFfmpeg` | FFmpeg path detection |
-| `upscale.py` | `TestCheckNvenc` | NVENC encoder detection (mocked) |
-| `upscale.py` | `TestEncoderArgs` | GPU / CPU encoder argument generation |
-| `upscale.py` | `TestAutoTileSize` | VRAM-based auto tile size selection |
-| `upscale.py` | `TestUpscaleFramesThreaded` | Threaded I/O pipeline (requires opencv) |
-| `upscale.py` | `TestGetVideoInfo` | Video info extraction (requires ffprobe + test_clip.mp4) |
-| `upscale.py` | `TestUpscaleSimple` | Lanczos upscale integration test (requires ffmpeg) |
-| `upscaler_common.py` | `TestBuildUpscaleCmd` | Shared upscale.py invocation command building (GUI + batch) |
-| `upscaler_common.py` | `TestFindVideoFiles` | Video extension filtering and recursive search |
-| `batch_upscale.py` | `TestFmtTime` | Time formatting |
-| `batch_upscale.py` | `TestProcessFile` | Subprocess invocation logic (mocked) |
-| `launcher.py` | `TestFmtEta` | GUI countdown time formatting |
-| `launcher.py` | `TestLangStructure` | Translation dict completeness and placeholder consistency |
-
-Integration tests require `test_clip.mp4` (a short 5-second clip extracted from any video).
-
----
-
-## Compatibility Patches
-
-After installing the AI packages, you may encounter the following error on Python 3.11+. Apply the one-time patch below:
-
-**`ModuleNotFoundError: torchvision.transforms.functional_tensor`**
-
-```powershell
-python -c "
-import site, pathlib
-p = pathlib.Path(site.getsitepackages()[0]) / 'basicsr/data/degradations.py'
-p.write_text(p.read_text().replace(
-    'from torchvision.transforms.functional_tensor import rgb_to_grayscale',
-    'from torchvision.transforms.functional import rgb_to_grayscale'
-))
-print('patched:', p)
-"
-```
-
----
+107 tests. Integration tests generate their own clip; tests needing FFmpeg or torch are skipped when unavailable. Covers target resolution, FFmpeg discovery, the streaming pipeline, tiling, weight verification, data-safety and argument-injection regressions, and an end-to-end AI pipeline.
 
 ## File Structure
 
 ```
-video/
-├── start.bat           # Double-click to open GUI (entry point for general users)
-├── launcher.py         # GUI main application (live progress, language switcher, GPU status)
-├── upscale.py          # Single-file CLI tool (core upscaling logic)
-├── batch_upscale.py    # Batch processing CLI tool
-├── upscaler_common.py  # Shared constants and command builder for launcher.py / batch_upscale.py
-├── test_upscale.py     # Unit and integration tests (91 test cases)
-├── force_delete.bat    # Force-delete launcher (drag-and-drop or double-click)
-├── force_delete.ps1    # Force-delete logic (retry + reboot scheduling)
-├── install_ai.bat      # One-click AI package installer (CLI version)
-├── README.md           # This document (Traditional Chinese)
-└── README.en.md        # This document (English)
+video-upscaler/
+├── start.bat           # Double-click to open the GUI
+├── launcher.py         # GUI
+├── upscale.py          # Single-file CLI
+├── batch_upscale.py    # Batch CLI
+├── ai_engine.py        # Real-ESRGAN network, weight verification, streaming pipeline
+├── ffmpeg_utils.py     # FFmpeg discovery, input restrictions, probing, safe writes
+├── upscaler_common.py  # Shared constants, batch planning, install steps
+├── requirements.txt    # AI-mode dependencies
+├── test_upscale.py     # Unit and integration tests
+├── force_delete.bat    # Force-delete launcher
+├── force_delete.ps1    # Force-delete logic
+├── install_ai.bat      # AI package installer (CLI)
+├── README.md           # Documentation (Traditional Chinese)
+└── README.en.md        # Documentation (English)
 ```
